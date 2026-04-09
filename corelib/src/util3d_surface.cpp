@@ -47,6 +47,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <pcl/surface/mls.h>
 #include <pcl18/surface/texture_mapping.h>
 #include <pcl/features/integral_image_normal.h>
+#include <cstdint>
+#include <cstring>
 
 #ifdef RTABMAP_ALICE_VISION
 #include <aliceVision/sfmData/SfMData.hpp>
@@ -1072,6 +1074,201 @@ pcl::TextureMesh::Ptr concatenateTextureMeshes(const std::list<pcl::TextureMesh:
 int gcd(int a, int b) {
     return b == 0 ? a : gcd(b, a % b);
 }
+
+namespace {
+
+static const unsigned char kMultiTextureBlobMagic[8] = {'R', 'T', 'M', 'T', 'E', 'X', '1', '\0'};
+
+void appendUInt32LE(std::vector<unsigned char> & bytes, std::uint32_t value)
+{
+	bytes.push_back(static_cast<unsigned char>(value & 0xff));
+	bytes.push_back(static_cast<unsigned char>((value >> 8) & 0xff));
+	bytes.push_back(static_cast<unsigned char>((value >> 16) & 0xff));
+	bytes.push_back(static_cast<unsigned char>((value >> 24) & 0xff));
+}
+
+cv::Mat blobBytesToMat(const std::vector<unsigned char> & bytes)
+{
+	if(bytes.empty())
+	{
+		return cv::Mat();
+	}
+	return cv::Mat(1, (int)bytes.size(), CV_8UC1, const_cast<unsigned char *>(bytes.data())).clone();
+}
+
+void mergeTextureGains(
+		std::map<int, std::map<int, cv::Vec4d> > * output,
+		const std::map<int, std::map<int, cv::Vec4d> > & input)
+{
+	if(!output)
+	{
+		return;
+	}
+
+	for(std::map<int, std::map<int, cv::Vec4d> >::const_iterator iter=input.begin(); iter!=input.end(); ++iter)
+	{
+		std::map<int, std::map<int, cv::Vec4d> >::iterator jter = output->find(iter->first);
+		if(jter == output->end())
+		{
+			output->insert(*iter);
+		}
+		else
+		{
+			jter->second.insert(iter->second.begin(), iter->second.end());
+		}
+	}
+}
+
+void mergeTextureBlendingGains(
+		std::map<int, std::map<int, cv::Mat> > * output,
+		const std::map<int, std::map<int, cv::Mat> > & input)
+{
+	if(!output)
+	{
+		return;
+	}
+
+	for(std::map<int, std::map<int, cv::Mat> >::const_iterator iter=input.begin(); iter!=input.end(); ++iter)
+	{
+		std::map<int, std::map<int, cv::Mat> >::iterator jter = output->find(iter->first);
+		if(jter == output->end())
+		{
+			output->insert(*iter);
+		}
+		else
+		{
+			jter->second.insert(iter->second.begin(), iter->second.end());
+		}
+	}
+}
+
+bool extractTextureInfo(
+		const pcl::TextureMesh & mesh,
+		const std::map<int, cv::Mat> & images,
+		const std::map<int, std::vector<CameraModel> > & calibrations,
+		const Memory * memory,
+		const DBDriver * dbDriver,
+		std::vector<std::pair<int, int> > & textures,
+		cv::Size & imageSize)
+{
+	textures = std::vector<std::pair<int, int> >(mesh.tex_materials.size(), std::pair<int, int>(-1, 0));
+	imageSize = cv::Size();
+
+	for(unsigned int i=0; i<mesh.tex_materials.size(); ++i)
+	{
+		std::list<std::string> texFileSplit = uSplit(mesh.tex_materials[i].tex_file, '_');
+		if(!mesh.tex_materials[i].tex_file.empty() &&
+			mesh.tex_polygons[i].size() &&
+			uIsInteger(texFileSplit.front(), false))
+		{
+			textures[i].first = uStr2Int(texFileSplit.front());
+			if(texFileSplit.size() == 2 &&
+			   uIsInteger(texFileSplit.back(), false))
+			{
+				textures[i].second = uStr2Int(texFileSplit.back());
+			}
+
+			int textureId = textures[i].first;
+			if(imageSize.width == 0 || imageSize.height == 0)
+			{
+				if(images.find(textureId) != images.end() &&
+					!images.find(textureId)->second.empty() &&
+					calibrations.find(textureId) != calibrations.end())
+				{
+					const std::vector<CameraModel> & models = calibrations.find(textureId)->second;
+					UASSERT(models.size()>=1);
+					if(models[0].imageHeight()>0 &&
+						models[0].imageWidth()>0)
+					{
+						imageSize = models[0].imageSize();
+					}
+					else
+					{
+						cv::Mat image = images.find(textureId)->second;
+						if(image.rows == 1 && image.type() == CV_8UC1)
+						{
+							image = uncompressImage(image);
+						}
+						UASSERT(!image.empty());
+						imageSize = image.size();
+						if(models.size()>1)
+						{
+							imageSize.width/=models.size();
+						}
+					}
+				}
+				else if(memory)
+				{
+					SensorData data = memory->getNodeData(textureId, true, false, false, false);
+					const std::vector<CameraModel> & models = data.cameraModels();
+					const std::vector<StereoCameraModel> & stereoModels = data.stereoCameraModels();
+					if(models.size()>=1 &&
+						models[0].imageHeight()>0 &&
+						models[0].imageWidth()>0)
+					{
+						imageSize = models[0].imageSize();
+					}
+					else if(stereoModels.size()>=1 &&
+							stereoModels[0].left().imageHeight() > 0 &&
+							stereoModels[0].left().imageWidth() > 0)
+					{
+						imageSize = stereoModels[0].left().imageSize();
+					}
+					else
+					{
+						cv::Mat image;
+						data.uncompressDataConst(&image, 0);
+						UASSERT(!image.empty());
+						imageSize = image.size();
+						if(data.cameraModels().size()>1)
+						{
+							imageSize.width/=data.cameraModels().size();
+						}
+					}
+				}
+				else if(dbDriver)
+				{
+					std::vector<CameraModel> models;
+					std::vector<StereoCameraModel> stereoModels;
+					dbDriver->getCalibration(textureId, models, stereoModels);
+					if(models.size()>=1 &&
+						models[0].imageHeight()>0 &&
+						models[0].imageWidth()>0)
+					{
+						imageSize = models[0].imageSize();
+					}
+					else if(stereoModels.size()>=1 &&
+							stereoModels[0].left().imageHeight() > 0 &&
+							stereoModels[0].left().imageWidth() > 0)
+					{
+						imageSize = stereoModels[0].left().imageSize();
+					}
+					else
+					{
+						SensorData data;
+						dbDriver->getNodeData(textureId, data, true, false, false, false);
+						cv::Mat image;
+						data.uncompressDataConst(&image, 0);
+						UASSERT(!image.empty());
+						imageSize = image.size();
+						if(data.cameraModels().size()>1)
+						{
+							imageSize.width/=data.cameraModels().size();
+						}
+					}
+				}
+			}
+		}
+		else if(mesh.tex_polygons[i].size() && mesh.tex_materials[i].tex_file.compare("occluded")!=0)
+		{
+			UWARN("Failed parsing texture file name: %s", mesh.tex_materials[i].tex_file.c_str());
+		}
+	}
+
+	return !textures.empty() && imageSize.height > 0 && imageSize.width > 0;
+}
+
+} // namespace
 
 void concatenateTextureMaterials(pcl::TextureMesh & mesh, const cv::Size & imageSize, int textureSize, int maxTextures, float & scale, std::vector<bool> * materialsKept)
 {
@@ -2254,6 +2451,253 @@ cv::Mat mergeTextures(
 	}
 	UDEBUG("globalTextures=%d", globalTextures.cols?globalTextures.cols / globalTextures.rows:0);
 	return globalTextures;
+}
+
+cv::Mat mergeTexturesToBlob(
+		pcl::TextureMesh & mesh,
+		const std::map<int, cv::Mat> & images,
+		const std::map<int, std::vector<CameraModel> > & calibrations,
+		const Memory * memory,
+		const DBDriver * dbDriver,
+		int textureSize,
+		int textureCount,
+		const std::vector<std::map<int, pcl::PointXY> > & vertexToPixels,
+		bool gainCompensation,
+		float gainBeta,
+		bool gainRGB,
+		bool blending,
+		int blendingDecimation,
+		int brightnessContrastRatioLow,
+		int brightnessContrastRatioHigh,
+		bool exposureFusion,
+		const ProgressState * state,
+		unsigned char blankValue,
+		bool clearVertexColorUnderTexture,
+		std::map<int, std::map<int, cv::Vec4d> > * gains,
+		std::map<int, std::map<int, cv::Mat> > * blendingGains,
+		std::pair<float, float> * contrastValues)
+{
+	if(textureCount <= 1)
+	{
+		return mergeTextures(
+				mesh,
+				images,
+				calibrations,
+				memory,
+				dbDriver,
+				textureSize,
+				textureCount,
+				vertexToPixels,
+				gainCompensation,
+				gainBeta,
+				gainRGB,
+				blending,
+				blendingDecimation,
+				brightnessContrastRatioLow,
+				brightnessContrastRatioHigh,
+				exposureFusion,
+				state,
+				blankValue,
+				clearVertexColorUnderTexture,
+				gains,
+				blendingGains,
+				contrastValues);
+	}
+
+	std::vector<std::pair<int, int> > textures;
+	cv::Size imageSize;
+	if(!extractTextureInfo(mesh, images, calibrations, memory, dbDriver, textures, imageSize))
+	{
+		return cv::Mat();
+	}
+
+	pcl::TextureMesh originalMesh(mesh);
+	pcl::TextureMesh groupedMesh(mesh);
+	float scale = 0.0f;
+	std::vector<bool> materialsKept;
+	util3d::concatenateTextureMaterials(groupedMesh, imageSize, textureSize, textureCount, scale, &materialsKept);
+	if(!(scale && groupedMesh.tex_materials.size()))
+	{
+		mesh = groupedMesh;
+		return cv::Mat();
+	}
+
+	int cols = float(textureSize)/(scale*imageSize.width);
+	int rows = float(textureSize)/(scale*imageSize.height);
+	int materialsPerTexture = cols*rows;
+	int outputTextures = (int)groupedMesh.tex_materials.size();
+	if(outputTextures <= 1)
+	{
+		mesh = originalMesh;
+		return mergeTextures(
+				mesh,
+				images,
+				calibrations,
+				memory,
+				dbDriver,
+				textureSize,
+				textureCount,
+				vertexToPixels,
+				gainCompensation,
+				gainBeta,
+				gainRGB,
+				blending,
+				blendingDecimation,
+				brightnessContrastRatioLow,
+				brightnessContrastRatioHigh,
+				exposureFusion,
+				state,
+				blankValue,
+				clearVertexColorUnderTexture,
+				gains,
+				blendingGains,
+				contrastValues);
+	}
+
+	std::vector<std::vector<int> > materialGroups(outputTextures);
+	int oi = 0;
+	for(int t=0; t<(int)materialsKept.size(); ++t)
+	{
+		if(materialsKept[t])
+		{
+			int indexMaterial = oi / materialsPerTexture;
+			UASSERT(indexMaterial < outputTextures);
+			materialGroups[indexMaterial].push_back(t);
+			++oi;
+		}
+	}
+
+	pcl::TextureMesh outputMesh;
+	outputMesh.cloud = originalMesh.cloud;
+
+	std::vector<unsigned char> blobBytes;
+	blobBytes.insert(blobBytes.end(), kMultiTextureBlobMagic, kMultiTextureBlobMagic + 8);
+	appendUInt32LE(blobBytes, (std::uint32_t)outputTextures);
+
+	for(int textureIndex=0; textureIndex<outputTextures; ++textureIndex)
+	{
+		cv::Mat outputTexture;
+		if(materialGroups[textureIndex].empty())
+		{
+			outputTexture = cv::Mat(textureSize, textureSize, CV_8UC3, cv::Scalar::all(blankValue));
+			outputMesh.tex_materials.push_back(groupedMesh.tex_materials[textureIndex]);
+			outputMesh.tex_polygons.push_back(std::vector<pcl::Vertices>());
+			outputMesh.tex_coordinates.push_back(
+#if PCL_VERSION_COMPARE(>=, 1, 8, 0)
+					std::vector<Eigen::Vector2f, Eigen::aligned_allocator<Eigen::Vector2f> >()
+#else
+					std::vector<Eigen::Vector2f>()
+#endif
+			);
+		}
+		else
+		{
+			pcl::TextureMesh tempMesh;
+			tempMesh.cloud = outputMesh.cloud;
+
+			std::map<int, int> materialRemap;
+			for(unsigned int i=0; i<materialGroups[textureIndex].size(); ++i)
+			{
+				int originalMaterial = materialGroups[textureIndex][i];
+				materialRemap.insert(std::make_pair(originalMaterial, (int)i));
+				tempMesh.tex_materials.push_back(originalMesh.tex_materials[originalMaterial]);
+				tempMesh.tex_polygons.push_back(originalMesh.tex_polygons[originalMaterial]);
+				tempMesh.tex_coordinates.push_back(originalMesh.tex_coordinates[originalMaterial]);
+			}
+
+			std::vector<std::map<int, pcl::PointXY> > tempVertexToPixels;
+			if(vertexToPixels.size())
+			{
+				tempVertexToPixels.resize(vertexToPixels.size());
+				for(unsigned int p=0; p<vertexToPixels.size(); ++p)
+				{
+					for(std::map<int, pcl::PointXY>::const_iterator iter=vertexToPixels[p].begin(); iter!=vertexToPixels[p].end(); ++iter)
+					{
+						std::map<int, int>::const_iterator jter = materialRemap.find(iter->first);
+						if(jter != materialRemap.end())
+						{
+							tempVertexToPixels[p].insert(std::make_pair(jter->second, iter->second));
+						}
+					}
+				}
+			}
+
+			std::map<int, std::map<int, cv::Vec4d> > tempGains;
+			std::map<int, std::map<int, cv::Mat> > tempBlendingGains;
+			std::pair<float, float> tempContrastValues(0.0f, 0.0f);
+			outputTexture = mergeTextures(
+					tempMesh,
+					images,
+					calibrations,
+					memory,
+					dbDriver,
+					textureSize,
+					1,
+					tempVertexToPixels,
+					gainCompensation,
+					gainBeta,
+					gainRGB,
+					blending,
+					blendingDecimation,
+					brightnessContrastRatioLow,
+					brightnessContrastRatioHigh,
+					exposureFusion,
+					state,
+					blankValue,
+					clearVertexColorUnderTexture,
+					gains?&tempGains:0,
+					blendingGains?&tempBlendingGains:0,
+					contrastValues?&tempContrastValues:0);
+			if(outputTexture.empty())
+			{
+				return cv::Mat();
+			}
+			if(gains)
+			{
+				mergeTextureGains(gains, tempGains);
+			}
+			if(blendingGains)
+			{
+				mergeTextureBlendingGains(blendingGains, tempBlendingGains);
+			}
+			if(contrastValues)
+			{
+				*contrastValues = tempContrastValues;
+			}
+
+			pcl::TexMaterial material = groupedMesh.tex_materials[textureIndex];
+			if(tempMesh.tex_materials.size())
+			{
+				material.tex_illum = tempMesh.tex_materials[0].tex_illum;
+				material.tex_d = tempMesh.tex_materials[0].tex_d;
+				material.tex_Ns = tempMesh.tex_materials[0].tex_Ns;
+				material.tex_Ka = tempMesh.tex_materials[0].tex_Ka;
+				material.tex_Kd = tempMesh.tex_materials[0].tex_Kd;
+				material.tex_Ks = tempMesh.tex_materials[0].tex_Ks;
+			}
+			outputMesh.tex_materials.push_back(material);
+			outputMesh.tex_polygons.push_back(tempMesh.tex_polygons.size()?tempMesh.tex_polygons[0]:std::vector<pcl::Vertices>());
+			outputMesh.tex_coordinates.push_back(
+					tempMesh.tex_coordinates.size()?
+							tempMesh.tex_coordinates[0]:
+#if PCL_VERSION_COMPARE(>=, 1, 8, 0)
+							std::vector<Eigen::Vector2f, Eigen::aligned_allocator<Eigen::Vector2f> >()
+#else
+							std::vector<Eigen::Vector2f>()
+#endif
+			);
+			outputMesh.cloud = tempMesh.cloud;
+		}
+
+		UASSERT(outputTexture.rows == textureSize && outputTexture.cols == textureSize);
+		cv::Mat compressedTexture = compressImage2(outputTexture, ".jpg");
+		UASSERT(compressedTexture.rows == 1 && compressedTexture.type() == CV_8UC1 && compressedTexture.cols > 0);
+		appendUInt32LE(blobBytes, (std::uint32_t)compressedTexture.cols);
+		blobBytes.insert(blobBytes.end(), compressedTexture.data, compressedTexture.data + compressedTexture.cols);
+	}
+
+	mesh = outputMesh;
+	return blobBytesToMat(blobBytes);
 }
 
 void fixTextureMeshForVisualization(pcl::TextureMesh & textureMesh)

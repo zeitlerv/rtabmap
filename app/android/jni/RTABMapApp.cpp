@@ -3893,21 +3893,40 @@ bool RTABMapApp::exportMesh(
 				if(textureSize>0 && totalPolygons && textureMesh->tex_materials.size())
 				{
 					LOGI("Merging %d textures...", (int)textureMesh->tex_materials.size());
-					globalTextures = rtabmap::util3d::mergeTextures(
-							*textureMesh,
-							std::map<int, cv::Mat>(),
-							std::map<int, std::vector<rtabmap::CameraModel> >(),
-							rtabmap_->getMemory(),
-							0,
-							textureSize,
-							textureCount,
-							vertexToPixels,
-							true, 10.0f, true ,true, 0, 0, 0, false,
-							&progressionStatus_,
-                        	255,
-                            textureVertexColorPolicy == 1);
-                    LOGI("Merging %d textures... globalTextures=%dx%d", (int)textureMesh->tex_materials.size(),
-                         globalTextures.cols, globalTextures.rows);
+					if(textureCount > 1)
+					{
+						globalTextures = rtabmap::util3d::mergeTexturesToBlob(
+								*textureMesh,
+								std::map<int, cv::Mat>(),
+								std::map<int, std::vector<rtabmap::CameraModel> >(),
+								rtabmap_->getMemory(),
+								0,
+								textureSize,
+								textureCount,
+								vertexToPixels,
+								true, 10.0f, true ,true, 0, 0, 0, false,
+								&progressionStatus_,
+								255,
+								textureVertexColorPolicy == 1);
+					}
+					else
+					{
+						globalTextures = rtabmap::util3d::mergeTextures(
+								*textureMesh,
+								std::map<int, cv::Mat>(),
+								std::map<int, std::vector<rtabmap::CameraModel> >(),
+								rtabmap_->getMemory(),
+								0,
+								textureSize,
+								textureCount,
+								vertexToPixels,
+								true, 10.0f, true ,true, 0, 0, 0, false,
+								&progressionStatus_,
+	                        	255,
+	                            textureVertexColorPolicy == 1);
+					}
+					LOGI("Merging %d textures... globalTextures=%dx%d type=%d", (int)textureMesh->tex_materials.size(),
+							globalTextures.cols, globalTextures.rows, globalTextures.type());
 				}
 				if(progressionStatus_.isCanceled())
 				{
@@ -5099,4 +5118,3 @@ bool RTABMapApp::handleEvent(UEvent * event)
 	}
 	return false;
 }
-

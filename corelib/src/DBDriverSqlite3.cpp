@@ -45,10 +45,86 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 #include <set>
+#include <cstdint>
+#include <cstring>
 
 #include "rtabmap/utilite/UtiLite.h"
 
 namespace rtabmap {
+
+namespace {
+
+static const unsigned char kMultiTextureBlobMagic[8] = {'R', 'T', 'M', 'T', 'E', 'X', '1', '\0'};
+
+bool isMultiTextureBlob(const cv::Mat & bytes)
+{
+	return bytes.rows == 1 &&
+			bytes.type() == CV_8UC1 &&
+			bytes.cols >= 12 &&
+			std::memcmp(bytes.data, kMultiTextureBlobMagic, 8) == 0;
+}
+
+std::uint32_t readUInt32LE(const unsigned char * data)
+{
+	return std::uint32_t(data[0]) |
+			(std::uint32_t(data[1]) << 8) |
+			(std::uint32_t(data[2]) << 16) |
+			(std::uint32_t(data[3]) << 24);
+}
+
+cv::Mat decodeMultiTextureBlob(
+		const cv::Mat & bytes,
+		int expectedTextureCount = 0)
+{
+	UASSERT(isMultiTextureBlob(bytes));
+	size_t offset = 8;
+	UASSERT(offset + 4 <= bytes.total());
+	std::uint32_t textureCount = readUInt32LE(bytes.data + offset);
+	offset += 4;
+	UASSERT(textureCount > 0);
+	if(expectedTextureCount > 0)
+	{
+		UASSERT((int)textureCount == expectedTextureCount);
+	}
+
+	cv::Mat textures;
+	int textureSize = 0;
+	int textureType = -1;
+	for(std::uint32_t i=0; i<textureCount; ++i)
+	{
+		UASSERT(offset + 4 <= bytes.total());
+		std::uint32_t compressedSize = readUInt32LE(bytes.data + offset);
+		offset += 4;
+		UASSERT(compressedSize > 0);
+		UASSERT(offset + compressedSize <= bytes.total());
+
+		cv::Mat compressed(1, (int)compressedSize, CV_8UC1, const_cast<unsigned char *>(bytes.data + offset));
+		cv::Mat image = uncompressImage(compressed);
+		UASSERT(!image.empty());
+		UASSERT(image.rows > 0 && image.cols > 0);
+
+		if(textures.empty())
+		{
+			textureSize = image.rows;
+			textureType = image.type();
+			textures = cv::Mat(image.rows, image.cols * textureCount, image.type());
+		}
+		else
+		{
+			UASSERT(image.rows == textureSize);
+			UASSERT(image.cols == textures.cols / (int)textureCount);
+			UASSERT(image.type() == textureType);
+		}
+
+		image.copyTo(textures(cv::Rect(i * image.cols, 0, image.cols, image.rows)));
+		offset += compressedSize;
+	}
+
+	UASSERT(offset == bytes.total());
+	return textures;
+}
+
+} // namespace
 
 DBDriverSqlite3::DBDriverSqlite3(const ParametersMap & parameters) :
 	DBDriver(parameters),
@@ -5581,16 +5657,20 @@ void DBDriverSqlite3::saveOptimizedMeshQuery(
 					rc = sqlite3_bind_blob(ppStmt, index++, compressedTexCoords.data, compressedTexCoords.cols, SQLITE_STATIC);
 					UASSERT_MSG(rc == SQLITE_OK, uFormat("DB error (%s): %s", _version.c_str(), sqlite3_errmsg(_ppDb)).c_str());
 
-					UASSERT(!textures.empty() && textures.cols % textures.rows == 0 && textures.cols/textures.rows == (int)texCoords.size());
-					if(textures.rows == 1 && textures.type() == CV_8UC1)
-					{
-						//already compressed
-						compressedTextures = textures;
-					}
-					else
-					{
-						compressedTextures = compressImage2(textures, ".jpg");
-					}
+						bool multiTextureBlob = isMultiTextureBlob(textures);
+						if(!multiTextureBlob)
+						{
+							UASSERT(!textures.empty() && textures.cols % textures.rows == 0 && textures.cols/textures.rows == (int)texCoords.size());
+						}
+						if(textures.rows == 1 && textures.type() == CV_8UC1)
+						{
+							//already compressed
+							compressedTextures = textures;
+						}
+						else
+						{
+							compressedTextures = compressImage2(textures, ".jpg");
+						}
 					rc = sqlite3_bind_blob(ppStmt, index++, compressedTextures.data, compressedTextures.cols, SQLITE_STATIC);
 					UASSERT_MSG(rc == SQLITE_OK, uFormat("DB error (%s): %s", _version.c_str(), sqlite3_errmsg(_ppDb)).c_str());
 				}
@@ -5724,14 +5804,22 @@ cv::Mat DBDriverSqlite3::loadOptimizedMeshQuery(
 					//opt_tex_materials
 					data = sqlite3_column_blob(ppStmt, index);
 					dataSize = sqlite3_column_bytes(ppStmt, index++);
-					if(dataSize>0 && data)
-					{
-						if(textures)
+						if(dataSize>0 && data)
 						{
-							*textures = uncompressImage(cv::Mat(1, dataSize, CV_8UC1, (void *)data));
-							UDEBUG("textures=%dx%d", textures->cols, textures->rows);
+							if(textures)
+							{
+								cv::Mat textureBytes(1, dataSize, CV_8UC1, (void *)data);
+								if(isMultiTextureBlob(textureBytes))
+								{
+									*textures = decodeMultiTextureBlob(textureBytes, texCoords && !texCoords->empty()?(int)texCoords->size():0);
+								}
+								else
+								{
+									*textures = uncompressImage(textureBytes);
+								}
+								UDEBUG("textures=%dx%d", textures->cols, textures->rows);
+							}
 						}
-					}
 				}
 			}
 
